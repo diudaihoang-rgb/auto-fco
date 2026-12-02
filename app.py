@@ -22,7 +22,17 @@ from core import (
     single_instance,
     validate_profile,
 )
-from options import DEFAULT_MATERIAL_COUNT, DESTINATION_LEVELS, MAX_MATERIALS, read_options
+from options import (
+    DEFAULT_MATERIAL_COUNT,
+    DEFAULT_MAX_OVR,
+    DEFAULT_MIN_OVR,
+    DESTINATION_LEVELS,
+    MAX_MATERIALS,
+    MAX_OVR,
+    MIN_OVR,
+    read_options,
+)
+from ovr import OvrReader, valid_ovr_box
 
 
 BACKGROUND = "#edf3f7"
@@ -56,6 +66,7 @@ def read_profile(path: Path) -> dict:
     if not isinstance(profile, dict) or "window" not in profile or not isinstance(profile.get("levels"), dict):
         raise ValueError("Tệp không đúng định dạng hồ sơ hiệu chỉnh.")
     window = profile.get("window")
+    size = None
     if window is not None:
         if not isinstance(window, dict) or not isinstance(window.get("title"), str):
             raise ValueError("Hồ sơ thiếu tên cửa sổ.")
@@ -73,6 +84,11 @@ def read_profile(path: Path) -> dict:
             raise ValueError("Danh sách bước thao tác không hợp lệ.")
         if any(type(step.get("uses_material", False)) is not bool for step in settings["steps"]):
             raise ValueError("Phân loại bước chọn phôi trong hồ sơ không hợp lệ.")
+        if any(
+            step.get("ovr_box") is not None and (size is None or not valid_ovr_box(step["ovr_box"], size))
+            for step in settings["steps"]
+        ):
+            raise ValueError("Vùng OVR trong hồ sơ không hợp lệ.")
         if any(
             settings.get(kind) is not None and not isinstance(settings[kind], dict)
             for kind in RESULT_LABELS
@@ -95,7 +111,7 @@ def write_profile(path: Path, profile: dict) -> None:
 class CalibrationDialog(tk.Toplevel):
     """Đánh dấu một vùng nhận diện và một điểm click trên ảnh chụp."""
 
-    def __init__(self, parent, screenshot, kind, label, on_save, *, uses_material=False):
+    def __init__(self, parent, screenshot, kind, label, on_save, *, uses_material=False, ovr_box=None):
         super().__init__(parent)
         self.title("Hiệu chỉnh – " + (RESULT_LABELS.get(kind) or "Bước thao tác"))
         self.transient(parent)
@@ -108,8 +124,11 @@ class CalibrationDialog(tk.Toplevel):
         self.use_point = tk.BooleanVar(value=kind == "step")
         self.uses_material = tk.BooleanVar(value=uses_material)
         self.box = None
+        self.ovr_box = ovr_box
+        self.ovr_result = tk.StringVar()
         self.point = None
         self.drag_start = None
+        self.drag_mode = None
 
         options = ttk.Frame(self, padding=(14, 10), style="Body.TFrame")
         options.pack(fill="x")
@@ -117,9 +136,6 @@ class CalibrationDialog(tk.Toplevel):
             ttk.Label(options, text="Tên bước", style="Body.TLabel").pack(side="left")
             entry = ttk.Entry(options, width=26, textvariable=self.label)
             entry.pack(side="left", padx=(8, 16))
-            ttk.Checkbutton(options, text="Chọn phôi", variable=self.uses_material).pack(
-                side="left", padx=(0, 16)
-            )
         ttk.Radiobutton(options, text="Kéo vùng nhận diện", variable=self.mode, value="guard").pack(
             side="left", padx=(0, 12)
         )
@@ -142,6 +158,18 @@ class CalibrationDialog(tk.Toplevel):
             "failure": "Khoanh vùng thông báo thất bại. Tiến trình sẽ dừng tại màn hình này.",
         }[kind]
         ttk.Label(self, text=hint, style="Body.TLabel").pack(anchor="w", padx=14, pady=(0, 8))
+
+        if kind == "step":
+            materials = ttk.Frame(self, padding=(14, 0, 14, 8), style="Body.TFrame")
+            materials.pack(fill="x")
+            ttk.Checkbutton(
+                materials, text="Chọn phôi", variable=self.uses_material, command=self._toggle_material
+            ).pack(side="left", padx=(0, 12))
+            self.ovr_mode = ttk.Radiobutton(materials, text="Khoanh OVR", variable=self.mode, value="ovr")
+            self.ovr_mode.pack(side="left", padx=(0, 10))
+            self.ovr_test = ttk.Button(materials, text="Đọc thử OVR", command=self._test_ovr)
+            self.ovr_test.pack(side="left", padx=(0, 10))
+            ttk.Label(materials, textvariable=self.ovr_result, style="Muted.TLabel").pack(side="left")
 
         preview = screenshot.copy()
         preview.thumbnail(
@@ -171,7 +199,42 @@ class CalibrationDialog(tk.Toplevel):
         ttk.Button(footer, text="Lưu mẫu", style="Accent.TButton", command=self._save).pack(side="right")
         ttk.Button(footer, text="Hủy", command=self.destroy).pack(side="right", padx=8)
         self._toggle_point()
+        if kind == "step":
+            self._toggle_material()
         self.grab_set()
+
+    def _toggle_material(self):
+        enabled = self.uses_material.get()
+        ready = enabled and valid_ovr_box(self.ovr_box, self.screenshot.size)
+        self.ovr_mode.state(["!disabled"] if enabled else ["disabled"])
+        self.ovr_test.state(["!disabled"] if ready else ["disabled"])
+        self.canvas.delete("ovr")
+        self.ovr_result.set("Khoanh sát phần số OVR" if enabled and not ready else "")
+        if not enabled:
+            if self.mode.get() == "ovr":
+                self.mode.set("guard")
+            return
+        if ready:
+            x, y, width, height = self.ovr_box
+            preview_width, preview_height = self.preview_size
+            self.canvas.create_rectangle(
+                x * preview_width / self.screenshot.width,
+                y * preview_height / self.screenshot.height,
+                (x + width) * preview_width / self.screenshot.width,
+                (y + height) * preview_height / self.screenshot.height,
+                outline="#ad87fa", width=2, tags="ovr",
+            )
+            self.ovr_result.set(f"Vùng OVR {width} × {height} px")
+
+    def _test_ovr(self):
+        x, y, width, height = self.ovr_box
+        crop = self.screenshot.crop((x, y, x + width, y + height))
+        try:
+            value = OvrReader().read(crop)
+        except RuntimeError as error:
+            messagebox.showerror("Đọc thử OVR", str(error), parent=self)
+            return
+        self.ovr_result.set(f"Đọc được OVR {value}")
 
     def _toggle_point(self):
         self.point_button.state(["!disabled"] if self.use_point.get() else ["disabled"])
@@ -199,14 +262,18 @@ class CalibrationDialog(tk.Toplevel):
             self._describe()
             return
         self.drag_start = position
+        self.drag_mode = self.mode.get()
         self._drag(event)
 
     def _drag(self, event):
         if self.drag_start is None:
             return
-        self.canvas.delete("selection")
+        ovr = self.drag_mode == "ovr"
+        tag = "ovr" if ovr else "selection"
+        self.canvas.delete(tag)
         self.canvas.create_rectangle(
-            *self.drag_start, *self._canvas_position(event), outline="#23edbd", width=3, tags="selection"
+            *self.drag_start, *self._canvas_position(event),
+            outline="#ad87fa" if ovr else "#23edbd", width=3, tags=tag,
         )
 
     def _release(self, event):
@@ -217,7 +284,14 @@ class CalibrationDialog(tk.Toplevel):
         self.drag_start = None
         left, right = sorted((x0, x1))
         top, bottom = sorted((y0, y1))
-        self.box = [left, top, right - left + 1, bottom - top + 1]
+        box = [left, top, right - left + 1, bottom - top + 1]
+        if self.drag_mode == "ovr":
+            self.ovr_box = box
+            self._toggle_material()
+            if not valid_ovr_box(box, self.screenshot.size):
+                self.ovr_result.set("Chọn vùng từ 6 × 6 đến 160 × 90 px")
+            return
+        self.box = box
         self._describe()
         if self.use_point.get() and self.point is None and right - left >= 11 and bottom - top >= 9:
             self.mode.set("point")
@@ -252,6 +326,11 @@ class CalibrationDialog(tk.Toplevel):
         if self.kind == "step":
             item["label"] = label
             item["uses_material"] = self.uses_material.get()
+            if item["uses_material"] and self.ovr_box is not None:
+                if not valid_ovr_box(self.ovr_box, self.screenshot.size):
+                    messagebox.showerror("Vùng OVR", "Khoanh lại vùng OVR từ 6 × 6 đến 160 × 90 px.", parent=self)
+                    return
+                item["ovr_box"] = self.ovr_box
         self.on_save(item)
         self.destroy()
 
@@ -275,10 +354,14 @@ class UpgradeApp:
         self.status = tk.StringVar(value="Sẵn sàng")
         self.option_toggles = {
             key: tk.BooleanVar(value=False)
-            for key in ("enforce_material_counts", "beep_on_result", "save_result_images")
+            for key in ("enforce_material_counts", "enforce_ovr", "beep_on_result", "save_result_images")
         }
         self.material_counts = {str(level): tk.StringVar() for level in DESTINATION_LEVELS}
         self.bulk_count = tk.StringVar(value=str(DEFAULT_MATERIAL_COUNT))
+        self.material_ovr = {str(level): (tk.StringVar(), tk.StringVar()) for level in DESTINATION_LEVELS}
+        self.bulk_ovr = (
+            tk.StringVar(value=str(DEFAULT_MIN_OVR)), tk.StringVar(value=str(DEFAULT_MAX_OVR)),
+        )
         self.running = False
         self.capturing = False
         self.closing = False
@@ -412,35 +495,54 @@ class UpgradeApp:
         ).pack(anchor="w", pady=(6, 0))
 
     def _rules(self):
-        ttk.Checkbutton(
-            self.rules_tab, text="Áp dụng số phôi theo cấp đích",
-            variable=self.option_toggles["enforce_material_counts"], command=self._save_options,
-        ).pack(anchor="w")
+        toggles = ttk.Frame(self.rules_tab, style="Body.TFrame")
+        toggles.pack(fill="x")
+        for key, label in (
+            ("enforce_material_counts", "Áp dụng số phôi theo cấp đích"),
+            ("enforce_ovr", "Kiểm tra khoảng OVR của phôi"),
+        ):
+            ttk.Checkbutton(
+                toggles, text=label, variable=self.option_toggles[key], command=self._save_options,
+            ).pack(side="left", padx=(0, 18))
         ttk.Label(
             self.rules_tab,
-            text="Khi bật quy tắc, số bước Chọn phôi trong Hiệu chỉnh phải bằng số phôi đã đặt. "
-                 "Ví dụ lượt nâng từ +6 lên +7 dùng quy tắc của +7.",
+            text="Lượt nâng từ +6 lên +7 dùng quy tắc của +7. Đánh dấu bước Chọn phôi và khoanh riêng "
+                 "phần số OVR trong Hiệu chỉnh để đối chiếu trước khi bấm.",
             style="Muted.TLabel", wraplength=720,
-        ).pack(anchor="w", pady=(6, 15))
+        ).pack(anchor="w", pady=(6, 10))
 
-        counts = ttk.Frame(self.rules_tab, style="Body.TFrame")
-        counts.pack(anchor="w")
-        for index, (level, value) in enumerate(self.material_counts.items()):
-            row, column = divmod(index, 6)
-            holder = ttk.Frame(counts, padding=(0, 0, 16, 12), style="Body.TFrame")
-            holder.grid(row=row, column=column, sticky="w")
-            ttk.Label(holder, text=f"Lên +{level}", style="Body.TLabel").pack(anchor="w", pady=(0, 3))
-            combo = ttk.Combobox(holder, textvariable=value, values=MATERIAL_COUNTS, width=5,
-                                 state="readonly")
-            combo.pack(anchor="w")
-            combo.bind("<<ComboboxSelected>>", lambda _: self._save_options())
+        tables = ttk.Frame(self.rules_tab, style="Body.TFrame")
+        tables.pack(anchor="w")
+        levels = list(self.material_counts)
+        for offset in (0, 6):
+            group = ttk.Frame(tables, padding=(0, 0, 26, 0), style="Body.TFrame")
+            group.pack(side="left", anchor="n")
+            for column, heading in enumerate(("Cấp đích", "Số phôi", "OVR thấp", "OVR cao")):
+                ttk.Label(group, text=heading, style="Muted.TLabel").grid(
+                    row=0, column=column, sticky="w", padx=(0, 8), pady=(0, 4)
+                )
+            for row, level in enumerate(levels[offset:offset + 6], start=1):
+                ttk.Label(group, text=f"+{level}", style="Body.TLabel").grid(row=row, column=0, sticky="w")
+                combo = ttk.Combobox(group, textvariable=self.material_counts[level], values=MATERIAL_COUNTS,
+                                     width=4, state="readonly")
+                combo.grid(row=row, column=1, sticky="w", padx=(0, 8), pady=2)
+                combo.bind("<<ComboboxSelected>>", lambda _: self._save_options())
+                for column, value in enumerate(self.material_ovr[level], start=2):
+                    entry = ttk.Entry(group, textvariable=value, width=6)
+                    entry.grid(row=row, column=column, sticky="w", padx=(0, 8), pady=2)
+                    entry.bind("<Return>", lambda _: self._save_options())
+                    entry.bind("<FocusOut>", lambda _: self._save_options())
 
         bulk = ttk.Frame(self.rules_tab, style="Body.TFrame")
-        bulk.pack(anchor="w", pady=(5, 0))
-        ttk.Label(bulk, text="Số phôi mỗi lượt", style="Body.TLabel").pack(side="left")
+        bulk.pack(anchor="w", pady=(10, 0))
+        ttk.Label(bulk, text="Số phôi", style="Body.TLabel").pack(side="left")
         ttk.Combobox(bulk, textvariable=self.bulk_count, values=MATERIAL_COUNTS, width=5,
-                     state="readonly").pack(side="left", padx=(8, 10))
-        ttk.Button(bulk, text="Điền cho mọi cấp", command=self._fill_material_counts).pack(side="left")
+                     state="readonly").pack(side="left", padx=(6, 8))
+        ttk.Button(bulk, text="Điền số phôi", command=self._fill_material_counts).pack(side="left", padx=(0, 18))
+        ttk.Label(bulk, text="Khoảng OVR", style="Body.TLabel").pack(side="left", padx=(0, 6))
+        for value in self.bulk_ovr:
+            ttk.Entry(bulk, textvariable=value, width=6).pack(side="left", padx=(0, 5))
+        ttk.Button(bulk, text="Điền khoảng OVR", command=self._fill_material_ovr).pack(side="left", padx=(3, 0))
 
     def _controls(self):
         row = ttk.Frame(self.run_tab, style="Body.TFrame")
@@ -528,19 +630,52 @@ class UpgradeApp:
             value.set(options[key])
         for level, value in self.material_counts.items():
             value.set(str(options["material_counts"][level]))
+        for level, (minimum, maximum) in self.material_ovr.items():
+            interval = options["material_ovr"][level]
+            minimum.set(str(interval["min"]))
+            maximum.set(str(interval["max"]))
 
     def _save_options(self):
         options = {key: value.get() for key, value in self.option_toggles.items()}
         options["material_counts"] = {
             level: int(value.get()) for level, value in self.material_counts.items()
         }
-        self.profile["options"] = options
-        self._persist()
+        try:
+            options["material_ovr"] = {
+                level: self._read_ovr_range(values) for level, values in self.material_ovr.items()
+            }
+            checked = read_options({"options": options})
+        except ValueError as error:
+            self.status.set(str(error))
+            return False
+        if checked != read_options(self.profile):
+            self.profile["options"] = checked
+            self._persist()
+        return True
+
+    def _read_ovr_range(self, values):
+        try:
+            minimum, maximum = (int(value.get()) for value in values)
+        except ValueError:
+            raise ValueError(f"Nhập OVR dưới dạng số nguyên từ {MIN_OVR} đến {MAX_OVR}.") from None
+        return {"min": minimum, "max": maximum}
 
     def _fill_material_counts(self):
         count = self.bulk_count.get()
         for value in self.material_counts.values():
             value.set(count)
+        self._save_options()
+
+    def _fill_material_ovr(self):
+        try:
+            interval = self._read_ovr_range(self.bulk_ovr)
+            read_options({"options": {"material_ovr": {"2": interval}}})
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        for minimum, maximum in self.material_ovr.values():
+            minimum.set(str(interval["min"]))
+            maximum.set(str(interval["max"]))
         self._save_options()
 
     def _refresh(self, select=None):
@@ -556,6 +691,8 @@ class UpgradeApp:
             label = str(item.get("label") or "Bước thao tác")
             if item.get("uses_material"):
                 label += "  ·  Chọn phôi"
+                if item.get("ovr_box"):
+                    label += "  ·  Có vùng OVR"
             self.step_list.insert(tk.END, f"{line:02d}    {label}")
         if select is not None and steps:
             index = min(select, len(steps) - 1)
@@ -655,7 +792,10 @@ class UpgradeApp:
         index = self._selection()
         if index is not None:
             step = self._settings()["steps"][index]
-            self._capture("step", index, step.get("label", ""), uses_material=step.get("uses_material", False))
+            self._capture(
+                "step", index, step.get("label", ""),
+                uses_material=step.get("uses_material", False), ovr_box=step.get("ovr_box"),
+            )
 
     def _move_step(self, direction):
         if self.capturing:
@@ -687,7 +827,7 @@ class UpgradeApp:
             self._persist()
             self._refresh()
 
-    def _capture(self, kind, index=None, label="", *, uses_material=False):
+    def _capture(self, kind, index=None, label="", *, uses_material=False, ovr_box=None):
         if self.running or self.capturing or (kind == "success_jump" and int(self.level.get()) > 11):
             return
         self.capturing = True
@@ -733,7 +873,10 @@ class UpgradeApp:
                 self._refresh(index if index is not None else len(settings["steps"]) - 1)
 
             self.status.set("Đang hiệu chỉnh mẫu")
-            CalibrationDialog(self.root, screenshot, kind, label, save, uses_material=uses_material)
+            CalibrationDialog(
+                self.root, screenshot, kind, label, save,
+                uses_material=uses_material, ovr_box=ovr_box,
+            )
 
         self.root.after(COUNTDOWN_MS, capture)
 
@@ -758,6 +901,9 @@ class UpgradeApp:
             self._log(f"Hãy hiệu chỉnh cửa sổ và bước đầu cho thẻ +{start}.")
             return
         if real_run:
+            if not self._save_options():
+                self._log(self.status.get())
+                return
             try:
                 validate_profile(self.profile, start, target)
             except (RuntimeError, ValueError) as error:

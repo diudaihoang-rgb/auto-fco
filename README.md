@@ -26,6 +26,15 @@ Khi ghi hoặc chụp lại một bước bấm vào ô nguyên liệu, đánh d
 
 Hồ sơ cũ vẫn có thể dùng. Các công tắc mới mặc định tắt.
 
+## Kiểm tra OVR trước khi chọn phôi
+
+1. Cài Tesseract OCR cho Windows với dữ liệu nhận diện tiếng Anh. Nếu cài ngoài thư mục mặc định, thêm thư mục chứa `tesseract.exe` vào PATH. [Hướng dẫn cài Tesseract](https://tesseract-ocr.github.io/tessdoc/Installation.html#windows)
+2. Trong **Quy tắc phôi**, đặt **OVR thấp** và **OVR cao** cho cấp đích. Có thể chọn **Điền khoảng OVR** để áp dụng cùng một khoảng cho các cấp. Ví dụ, đặt **55–80** ở hàng **+7** cho lượt nâng từ **+6 lên +7**.
+3. Trong **Hiệu chỉnh**, chụp từng bước **Chọn phôi**, chọn **Khoanh OVR** và kéo khung ôm sát chữ số trong cột OVR, cùng hàng với ô bạn sẽ bấm. Chừa cột **Thẻ** và mũi tên màu ra ngoài khung. Bấm **Đọc thử OVR** để so kết quả với số trong game rồi lưu bước.
+4. Bật **Kiểm tra khoảng OVR của phôi**. Trước mỗi bước chọn phôi, chương trình đọc OVR của hàng đã hiệu chỉnh. Khi giá trị nằm ngoài khoảng, ảnh đổi trong lúc đọc hoặc bộ đọc thiếu chắc chắn, chương trình dừng trước khi chọn thẻ đó. Việc đổi sang một hàng khác được thực hiện trong hồ sơ hiệu chỉnh.
+
+Tesseract chỉ cần thiết khi dùng tính năng OVR. Hồ sơ đặt số phôi như cũ vẫn chạy với cài đặt mặc định.
+
 ## Chạy
 
 Trong tab **Lượt chạy**, chọn **Thẻ hiện tại**, **Mức mục tiêu** và **Số lượt tối đa**. Chọn **Kiểm tra nhận diện** để thử khớp bước đầu mà không bấm chuột. Khi đã kiểm tra hồ sơ, chọn **Bắt đầu nâng cấp** và chuyển lại game sau khi công cụ thu nhỏ.

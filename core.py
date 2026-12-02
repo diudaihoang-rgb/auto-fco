@@ -17,6 +17,7 @@ from time import monotonic
 from PIL import Image, ImageChops, ImageGrab
 
 from options import read_options
+from ovr import OvrReader, valid_ovr_box
 
 MATCH_ERROR = 13
 STEP_TIMEOUT = 15.0
@@ -225,6 +226,7 @@ class Action:
     point: tuple[int, int] | None = None
     label: str = ""
     uses_material: bool = False
+    ovr_box: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -267,11 +269,15 @@ def decode_action(raw, size, name, required_point=False):
     uses_material = raw.get("uses_material", False)
     if type(uses_material) is not bool:
         raise RuntimeError(f"Dấu bước chọn phôi trong «{name}» không hợp lệ.")
+    ovr_box = raw.get("ovr_box")
+    if ovr_box is not None and not valid_ovr_box(ovr_box, size):
+        raise RuntimeError(f"Vùng OVR trong «{name}» không hợp lệ.")
     return Action(
         decode_guard(raw.get("guard"), size, name),
         point,
         label.strip() if isinstance(label, str) else "",
         uses_material,
+        tuple(ovr_box) if ovr_box is not None else None,
     )
 
 
@@ -317,6 +323,10 @@ def validate_profile(profile, start, target):
                     f"+{number} lên +{destination} có {actual_count} bước chọn phôi. "
                     f"Hồ sơ yêu cầu đủ {expected_count} bước."
                 )
+        if options["enforce_ovr"]:
+            materials = [step for step in steps if step.uses_material]
+            if not materials or any(step.ovr_box is None for step in materials):
+                raise RuntimeError(f"Cấp +{number} cần đánh dấu bước chọn phôi và khoanh vùng OVR cho từng bước đó.")
         success = decode_action(raw.get("success"), size, f"thành công +{number + 1}")
         failure = decode_action(raw.get("failure"), size, f"thất bại ở +{number}")
         jump = None
@@ -371,12 +381,25 @@ def wait_for_action(screen, window, choices, duration, stop_event, timeout_messa
     raise RuntimeError(timeout_message)
 
 
-def click_after_check(screen, window, action, stop_event, other_choices=()):
+def click_after_check(screen, window, action, stop_event, other_choices=(), *, ovr=None, on_status=None):
     abort_if_stopped(screen, stop_event)
     screen.require_window(window)
     frame = screen.snapshot(window)
     if not action.guard.matches(frame) or any(other.guard.matches(frame) for _, other in other_choices):
         raise RuntimeError("Màn hình đã đổi trước khi bấm. Đã dừng.")
+    if ovr is not None:
+        reader, bounds = ovr
+        number_image = crop(frame, action.ovr_box)
+        value = reader.read(number_image)
+        minimum, maximum = bounds["min"], bounds["max"]
+        if not minimum <= value <= maximum:
+            raise RuntimeError(f"OVR {value} nằm ngoài khoảng {minimum}–{maximum}. Đã dừng trước khi chọn phôi.")
+        abort_if_stopped(screen, stop_event)
+        current = screen.snapshot(window)
+        if not action.guard.matches(current) or crop(current, action.ovr_box).tobytes() != number_image.tobytes():
+            raise RuntimeError("Màn hình hoặc số OVR đã đổi trong lúc đọc. Đã dừng trước khi chọn phôi.")
+        if on_status is not None:
+            on_status(f"OVR {value} nằm trong khoảng {minimum}–{maximum}.")
     abort_if_stopped(screen, stop_event)
     screen.click(window, action.point)
 
@@ -427,6 +450,7 @@ def run_profile(profile, start, target, max_attempts, stop_event, on_status):
         raise RuntimeError("Số lần thử phải từ 1 đến 12.")
     expected, levels = validate_profile(profile, start, target)
     options = read_options(profile)
+    ovr_reader = OvrReader() if options["enforce_ovr"] else None
     screen = WindowsScreen()
     window = match_window(screen, expected)
     current = start
@@ -440,7 +464,10 @@ def run_profile(profile, start, target, max_attempts, stop_event, on_status):
                 screen, window, [(index, step)], STEP_TIMEOUT, stop_event,
                 f"+{current} · Không nhận diện được «{name}». Kiểm tra lại màn hình và hồ sơ.",
             )
-            click_after_check(screen, window, step, stop_event)
+            ovr = None
+            if step.uses_material and ovr_reader is not None:
+                ovr = (ovr_reader, options["material_ovr"][str(current + 1)])
+            click_after_check(screen, window, step, stop_event, ovr=ovr, on_status=on_status)
 
         results = [(current + 1, level.success), ("failure", level.failure)]
         if level.success_jump:
